@@ -1,3 +1,13 @@
+"""
+Plotting utilities shared by the Dirichlet demo and periodic study scripts.
+
+Provides:
+  - Consistent colour and marker palettes for each ROM method.
+  - A ``figure`` context manager that applies uniform rcParams, handles
+    tight-layout, and saves the figure to disk in one go.
+  - Helper functions to pick a colour/marker based on a descriptive string.
+"""
+
 from __future__ import annotations
 from pathlib import Path
 from contextlib import contextmanager
@@ -5,19 +15,22 @@ import matplotlib
 import matplotlib.pyplot as plt
 import numpy as np
 
+# Use the non-interactive Agg backend for headless rendering.
 matplotlib.use("Agg")
 
+# Consistent colour palette for each method in all figures.
 COLORS = {
-    "FOM": "#444444",
-    "Projection": "#17becf",
-    "POD-G": "#1f77b4",
-    "Galerkin": "#1f77b4",
-    "DEIM": "#e07000",
-    "ECSW": "#2ca02c",
-    "GNAT": "#d62728",
-    "LSPG": "#9467bd",
+    "FOM": "#444444",        # dark grey
+    "Projection": "#17becf", # cyan
+    "POD-G": "#1f77b4",      # blue
+    "Galerkin": "#1f77b4",   # blue (synonym for POD-G)
+    "DEIM": "#e07000",       # orange
+    "ECSW": "#2ca02c",       # green
+    "GNAT": "#d62728",       # red
+    "LSPG": "#9467bd",       # purple
 }
 
+# Consistent marker symbols for scatter / marked-line plots.
 MARKERS = {
     "FOM": "X",
     "Projection": "p",
@@ -30,11 +43,13 @@ MARKERS = {
 }
 
 DPI = 250
-WIDE = (7.2, 4.4)
-SQ = (5.2, 4.8)
+WIDE = (7.2, 4.4)    # wide aspect-ratio figure size (inches)
+SQ = (5.2, 4.8)       # near-square figure size
 
 
 def _pick_color(name: str) -> str:
+    """Return the colour hex code whose key appears (case-insensitive)
+    in `name`.  Falls back to grey if no key matches."""
     for k, v in COLORS.items():
         if k.lower() in name.lower():
             return v
@@ -42,6 +57,8 @@ def _pick_color(name: str) -> str:
 
 
 def _pick_marker(name: str) -> str:
+    """Return the marker symbol whose key appears (case-insensitive)
+    in `name`.  Falls back to circle ('o') if no key matches."""
     for k, v in MARKERS.items():
         if k.lower() in name.lower():
             return v
@@ -50,6 +67,28 @@ def _pick_marker(name: str) -> str:
 
 @contextmanager
 def figure(path: str | Path, size=WIDE, dpi=DPI):
+    """Context manager that creates a matplotlib figure, applies uniform
+    styling, and saves it to `path` on exit.
+
+    Usage::
+
+        with figure("out/my_plot.png") as (fig, ax):
+            ax.plot(x, y, label="data")
+            ax.set(xlabel="x", ylabel="y", title="My Plot")
+            ax.legend()
+
+    Styling decisions:
+      - Serif font (publication-style), modest font sizes.
+      - Thin grid lines behind the data, tick marks pointing inward on
+        all four sides.
+      - ``tight_layout`` with a small padding to minimise margins.
+      - Parent directories are created if they don't exist.
+
+    Args:
+        path: Output file path (relative or absolute).
+        size: Figure size (width, height) in inches.
+        dpi:  Dots per inch for both screen and saved output.
+    """
     plt.rcdefaults()
     plt.rcParams.update({
         "figure.dpi": dpi,

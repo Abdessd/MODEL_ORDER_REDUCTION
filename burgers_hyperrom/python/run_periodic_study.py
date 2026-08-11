@@ -1,3 +1,23 @@
+"""
+Periodic-boundary-condition benchmark script (low-viscosity stress test).
+
+This script runs a comprehensive ROM study for the periodic 2D Burgers
+equation on [0, 2pi]^2 with nu approx 0.01.  The small viscosity combined
+with periodic BC creates a challenging case for model reduction because the
+flow develops sharp gradients and the solution is sensitive to parameter
+variations (phase shifts of the initial condition).
+
+Pipeline (6 phases):
+  1. Generate FOM training data at multiple initial-condition phases.
+  2. FOM validation: discrete residual, temporal/spatial convergence refs.
+  3. POD + rank sweep (r = 3..16): projection, Galerkin, LSPG errors.
+  4. Chosen-rank (r=6): Galerkin and LSPG ROM simulations.
+  5. Hyper-reduction offline training + budget sweep (8..48 eqs/cells).
+  6. Save JSON summary + 26 diagnostic plots.
+
+26 plots generated -> results_periodic/*.png
+"""
+
 from __future__ import annotations
 from pathlib import Path
 import json, time
@@ -16,18 +36,26 @@ OUT.mkdir(exist_ok=True)
 
 
 def rel(A, B):
+    """Frobenius-norm relative error: ||A - B|| / ||B||."""
     return float(np.linalg.norm(A - B) / np.linalg.norm(B))
 
 def energy(Q, nc):
+    """Mean kinetic energy: 0.5*<u^2 + v^2> at each time step."""
     return 0.5 * np.mean(Q[:nc]**2 + Q[nc:]**2, axis=0)
 
 def grad_rms(Q, nx, ny):
+    """RMS of velocity gradients (steepening diagnostic).
+
+    Computes central finite-difference approximations of du/dx, du/dy,
+    dv/dx, dv/dy using np.roll with periodic wrap-around.
+    """
     n = nx * ny
     dx, dy = 2 * np.pi / nx, 2 * np.pi / ny
     out = []
     for k in range(Q.shape[1]):
         u = Q[:n, k].reshape(ny, nx)
         v = Q[n:, k].reshape(ny, nx)
+        # Central differences with periodic BC via np.roll.
         ux = (np.roll(u, -1, 1) - np.roll(u, 1, 1)) / (2 * dx)
         uy = (np.roll(u, -1, 0) - np.roll(u, 1, 0)) / (2 * dy)
         vx = (np.roll(v, -1, 1) - np.roll(v, 1, 1)) / (2 * dx)
@@ -36,24 +64,38 @@ def grad_rms(Q, nx, ny):
     return np.asarray(out)
 
 def err_t(Q, Qf):
+    """Instantaneous relative error at each time step."""
     return np.linalg.norm(Q - Qf, axis=0) / np.maximum(np.linalg.norm(Qf, axis=0), 1e-14)
 
 def proj(qref, Phi, Q):
+    """L2 projection of a trajectory onto the affine subspace qref + span(Phi)."""
     return qref[:, None] + Phi @ (Phi.T @ (Q - qref[:, None]))
 
 def resid_rms(bf, Q, dt, nu, nx, ny):
+    """RMS of the backward-Euler residual at each time step."""
     v = np.zeros(Q.shape[1])
     for k in range(1, Q.shape[1]):
         v[k] = np.linalg.norm(bf.residual(nx, ny, dt, nu, Q[:, k], Q[:, k - 1])) / np.sqrt(Q.shape[0])
     return v
 
 def phys_cells(eqids, nc):
+    """Map equation indices (0..2*nc-1) to physical cell indices (0..nc-1).
+
+    For the periodic case, v-component eq-indices are offset by nc.
+    Using mod nc handles both u and v.
+    """
     return np.unique(np.asarray(eqids, int) % nc)
 
 def sample_mesh(cells, nx, ny):
+    """Extend cell indices to include neighbours (stencil connectivity).
+
+    Computes the union of a set of cells and their 4 nearest neighbours
+    (up/down/left/right, periodic wrap-around).  This estimates the mesh
+    footprint needed for FD evaluations at the sampled points.
+    """
     cc = set()
     for c in np.asarray(cells, int):
-        j, i = c // nx, c % nx
+        j, i = c // nx, c % nx  # (row, col)
         for ii, jj in [(i, j), ((i - 1) % nx, j), ((i + 1) % nx, j),
                         (i, (j - 1) % ny), (i, (j + 1) % ny)]:
             cc.add(jj * nx + ii)
@@ -61,16 +103,24 @@ def sample_mesh(cells, nx, ny):
 
 
 def run():
+    """Main periodic study pipeline.
+
+    Returns:
+        dict with all configuration, validation, and benchmark data
+        (also saved to results_periodic/study_results.json).
+    """
     bf = PeriodicBurgersFortran()
     nx, ny = 24, 24
     ncell = nx * ny
     nstate = 2 * ncell
     dt, nu = 0.005, 0.01
-    train_phases = [-0.12, 0., 0.12]
-    test_phase = 0.18
+    train_phases = [-0.12, 0., 0.12]   # training initial-condition phases
+    test_phase = 0.18                    # held-out test phase
     nsteps, r = 120, 6
 
-    # ---- FOM data ----
+    # =====================================================================
+    # Phase 1 — FOM data generation (training + test trajectories)
+    # =====================================================================
     traj, params = [], []
     t0 = time.perf_counter()
     for ph in train_phases:
@@ -81,28 +131,36 @@ def run():
     Qf, t = bf.solve(nx, ny, nsteps, dt, nu, test_phase)
     test_fom_time = time.perf_counter() - t0
 
+    # =====================================================================
+    # Phase 2 — FOM validation: discrete residual and convergence references
+    # =====================================================================
     fom_res = resid_rms(bf, Qf, dt, nu, nx, ny)
     max_fom_res = float(np.max(fom_res[1:]))
 
+    # Temporal convergence: compare coarse (dt=0.005, 100 steps) vs. fine.
     Qco, _ = bf.solve(nx, ny, 100, .005, nu, test_phase)
     Qfi, _ = bf.solve(nx, ny, 200, .0025, nu, test_phase, stride=2)
     time_ref_traj = rel(Qco, Qfi)
     time_ref_final = rel(Qco[:, -1], Qfi[:, -1])
 
+    # Spatial convergence: 24x24 vs. 48x48 (subsampled to 24x24).
     Q24, _ = bf.solve(24, 24, 200, .0025, nu, test_phase, stride=2)
     Q48, _ = bf.solve(48, 48, 200, .0025, nu, test_phase, stride=2)
+    # Subsample the 48x48 result onto the 24x24 grid (every other point).
     idx = np.array([j * 48 + i for j in range(0, 48, 2) for i in range(0, 48, 2)])
     Q48s = np.vstack([Q48[idx], Q48[48 * 48 + idx]])
     space_ref_traj = rel(Q24, Q48s)
     space_ref_final = rel(Q24[:, -1], Q48s[:, -1])
 
-    # ---- POD ----
+    # =====================================================================
+    # Phase 3 — POD of state snapshots + rank sweep
+    # =====================================================================
     S = np.concatenate(traj, axis=1)
     qref = S.mean(1)
     U, s, _ = np.linalg.svd(S - qref[:, None], full_matrices=False)
     energy_capture = np.cumsum(s * s) / np.sum(s * s)
 
-    # ---- Rank sweep ----
+    # Sweep over POD ranks: projection error, Galerkin error, LSPG error.
     ranks = [3, 4, 5, 6, 7, 8, 10, 12, 16]
     rank_rows = []
     for rr in ranks:
@@ -124,7 +182,9 @@ def run():
                           "gal_time": tg, "lspg_time": tl, "lspg_iterations": itl,
                           "energy_capture": float(energy_capture[rr - 1])})
 
-    # ---- Chosen rank ROMs ----
+    # =====================================================================
+    # Phase 4 — Chosen-rank (r=6): run Galerkin and LSPG ROMs
+    # =====================================================================
     Phi = U[:, :r]
     data = PeriodicROMData(nx, ny, dt, qref, Phi)
     sol = PeriodicROMSolvers(bf, data)
@@ -132,16 +192,20 @@ def run():
     Ag, tg = sol.galerkin(nu, test_phase, nsteps); Qg = sol.reconstruct(Ag)
     Al, tl, lits = sol.lspg(nu, test_phase, nsteps); Ql = sol.reconstruct(Al)
 
-    # ---- Hyper-reduction offline ----
+    # =====================================================================
+    # Phase 5 — Hyper-reduction offline training + budget sweep
+    # =====================================================================
+    # Nonlinear snapshots -> DEIM + ECSW bases.
     Ns = nonlinear_snapshots(bf, nx, ny, traj, stride=2)
     Un, sn, _ = np.linalg.svd(Ns, full_matrices=False)
+    # Residual snapshots from Newton iterations -> GNAT basis.
     Rs = residual_snapshots(bf, nx, ny, dt, traj, params, stride=5)
     Ur, sr, _ = np.linalg.svd(Rs, full_matrices=False)
     rR = 12; PhiR = Ur[:, :rR]
-    budgets = [8, 12, 16, 24, 32, 48]
+    budgets = [8, 12, 16, 24, 32, 48]  # sample budgets for each method
     hrows = []; stored = {}
     for m_b in budgets:
-        # DEIM
+        # --- DEIM ---
         p = deim_indices(Un[:, :m_b])
         try:
             A, tt = sol.deim(nu, test_phase, nsteps, Un, p); Q = sol.reconstruct(A)
@@ -152,7 +216,7 @@ def run():
             if m_b == 12: stored["DEIM"] = (Q, p, mesh)
         except Exception as ex:
             hrows.append({"method": "DEIM", "budget": m_b, "error": None, "failure": str(ex)})
-        # ECSW
+        # --- ECSW ---
         cells_e, w_e, trel = train_ecsw(Phi, Ns, ncell, m_b, tol=1e-8)
         mesh_e = sample_mesh(cells_e, nx, ny)
         try:
@@ -163,7 +227,7 @@ def run():
             if m_b == 32: stored["ECSW"] = (Q, cells_e, mesh_e, w_e)
         except Exception as ex:
             hrows.append({"method": "ECSW", "budget": m_b, "error": None, "failure": str(ex)})
-        # GNAT
+        # --- GNAT ---
         if m_b >= rR:
             ids_g = gnat_sample_indices(PhiR, m_b)
             mesh_g = sample_mesh(phys_cells(ids_g, ncell), nx, ny)
@@ -177,6 +241,7 @@ def run():
             except Exception as ex:
                 hrows.append({"method": "GNAT", "budget": m_b, "error": None, "failure": str(ex)})
 
+    # Collect representative trajectories for diagnostic plots.
     reps = {"Projection": Qp, "Galerkin": Qg, "LSPG": Ql,
             "DEIM": stored["DEIM"][0], "ECSW": stored["ECSW"][0],
             "GNAT": stored["GNAT"][0]}
@@ -638,7 +703,9 @@ def run():
                    label=f"Test phase={test_phase:.2f}")
         ax.legend(fontsize=7)
 
-    # ---- SAVE ----
+    # =====================================================================
+    # Phase 6 — Save results: NPZ and JSON
+    # =====================================================================
     np.savez_compressed(OUT / "periodic_diagnostics.npz",
                         times=t, Qf=Qf, Qproj=Qp, Qgal=Qg, Qlspg=Ql,
                         Qdeim=stored["DEIM"][0], Qecsw=stored["ECSW"][0],
