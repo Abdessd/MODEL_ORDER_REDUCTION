@@ -1,0 +1,22 @@
+__pycache__/
+*.pyc
+*.pyo
+*.mod
+*.so
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+.ipynb_checkpoints/
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# Generated output
+results/
+results_periodic/
+*.npz
